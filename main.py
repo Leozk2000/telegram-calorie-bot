@@ -1,8 +1,11 @@
 import os
 import json
+import hashlib
+import hmac
 import logging
 import re
 import sys
+import threading
 import time
 import traceback
 from datetime import datetime, timezone, timedelta
@@ -58,6 +61,25 @@ def register_secret(value: str | None) -> None:
         _SECRETS.append(value)
 
 
+def register_configured_secret(value: str | None) -> None:
+    """Register a configured secret and each of its lines.
+
+    PEM regexes only match a full BEGIN/END block. A traceback can contain
+    one base64 line of the service-account key on its own, so each line is
+    registered and removed by literal match.
+    """
+    if not value:
+        return
+    register_secret(value)
+    encoded = quote(value, safe="")
+    if encoded != value:
+        register_secret(encoded)
+    for line in value.splitlines():
+        piece = line.strip()
+        if piece and piece != value:
+            register_secret(piece)
+
+
 def redact_secrets(text: str) -> str:
     """Remove known secrets and token-shaped strings from log text."""
     if not isinstance(text, str) or not text:
@@ -88,11 +110,19 @@ class _RedactingFilter(logging.Filter):
         return True
 
 
-def _redacting_excepthook(exc_type, exc, tb) -> None:
+def _write_redacted_traceback(exc_type, exc, tb) -> None:
     text = "".join(traceback.format_exception(exc_type, exc, tb))
     sys.stderr.write(redact_secrets(text))
     if not text.endswith("\n"):
         sys.stderr.write("\n")
+
+
+def _redacting_excepthook(exc_type, exc, tb) -> None:
+    _write_redacted_traceback(exc_type, exc, tb)
+
+
+def _redacting_threading_excepthook(args: threading.ExceptHookArgs) -> None:
+    _write_redacted_traceback(args.exc_type, args.exc_value, args.exc_traceback)
 
 
 def install_redaction() -> None:
@@ -100,13 +130,16 @@ def install_redaction() -> None:
 
     Filters on a parent logger do not apply to children, and libraries log
     under their own names (werkzeug, TeleBot, urllib3, google_genai, httpcore).
-    Wrapping Logger.handle covers a record once, whichever logger emits it.
+    Wrapping Logger.handle covers a record once, whichever logger emits it,
+    including Flask's "Exception on ..." line. sys.excepthook does not run
+    for threads, so threading.excepthook is set too.
     """
     global _REDACTION_INSTALLED
     if _REDACTION_INSTALLED:
         return
     _REDACTION_INSTALLED = True
     sys.excepthook = _redacting_excepthook
+    threading.excepthook = _redacting_threading_excepthook
     redactor = _RedactingFilter()
     original_handle = logging.Logger.handle
 
@@ -142,10 +175,13 @@ def require_env(name: str) -> str:
 
 def validate_telegram_token(value: str) -> str:
     token = value.strip()
-    if not _TELEGRAM_TOKEN_RE.fullmatch(token):
+    if not token:
         raise ConfigError(
-            "TELEGRAM_TOKEN is malformed. Expected a BotFather token: digits, a "
-            "colon, then a secret made of letters, digits, '_' or '-'. "
+            "TELEGRAM_TOKEN is missing or empty. Set it in the environment and restart."
+        )
+    if not _TELEGRAM_TOKEN_RE.fullmatch(token):
+        print(
+            "⚠️ TELEGRAM_TOKEN is set but does not match the usual BotFather shape. "
             "The value was not logged."
         )
     return token
@@ -153,9 +189,13 @@ def validate_telegram_token(value: str) -> str:
 
 def validate_gemini_key(value: str) -> str:
     key = value.strip()
-    if not _GEMINI_KEY_RE.fullmatch(key):
+    if not key:
         raise ConfigError(
-            "GEMINI_KEY is malformed. Expected a key with no spaces. "
+            "GEMINI_KEY is missing or empty. Set it in the environment and restart."
+        )
+    if not _GEMINI_KEY_RE.fullmatch(key):
+        print(
+            "⚠️ GEMINI_KEY is set but does not look like a single API key token. "
             "The value was not logged."
         )
     return key
@@ -193,35 +233,20 @@ def validate_google_creds(value: str) -> dict:
 
 
 def validate_render_external_url(value: str | None) -> str:
+    """Accept the URL Render sets and normalise it. Do not reject its shape."""
     if value is None or not str(value).strip():
         raise ConfigError(
             "RENDER_EXTERNAL_URL is not set. Render sets this automatically for "
             "Web Services. If it's missing, confirm this is running as a Web "
             "Service and not a background worker."
         )
-    url = str(value).strip()
-    if any(ch.isspace() for ch in url) or not (
-        url.startswith("https://") or url.startswith("http://")
-    ):
-        raise ConfigError(
-            "RENDER_EXTERNAL_URL is malformed. Expected an http(s) URL with no "
-            "spaces. The value was not logged."
-        )
-    scheme_end = url.find("://") + 3
-    host = url[scheme_end:].split("/")[0]
-    if not host or "@" in host:
-        raise ConfigError(
-            "RENDER_EXTERNAL_URL is malformed. Expected an http(s) URL with no "
-            "embedded credentials. The value was not logged."
-        )
-    return url
+    return str(value).strip().rstrip("/")
 
 
 def validate_port(value: str | None) -> int:
+    """Use 10000 when PORT is unset. Reject a non-numeric value without echoing it."""
     if value is None or not str(value).strip():
-        raise ConfigError(
-            "PORT is missing or empty. Render sets this automatically for Web Services."
-        )
+        return 10000
     raw = str(value).strip()
     if not raw.isdigit():
         raise ConfigError(
@@ -237,6 +262,41 @@ def validate_port(value: str | None) -> int:
     return port
 
 
+_WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+
+def derive_webhook_credentials(token: str, override: str | None = None) -> tuple[str, str]:
+    """Return (path, secret_token) for Telegram setWebhook.
+
+    Render's edge logs the request path before this process sees it, so the
+    path is the fixed string /webhook and never the bot token. The header
+    secret is HMAC-SHA256 of the token, or WEBHOOK_SECRET when that is set.
+    Telegram only accepts A-Z, a-z, 0-9, _ and - in secret_token.
+    """
+    path = "/webhook"
+    raw_override = override if override is not None else os.environ.get("WEBHOOK_SECRET")
+    if raw_override is not None and raw_override.strip():
+        secret = raw_override.strip()
+        if not _WEBHOOK_SECRET_RE.fullmatch(secret):
+            raise ConfigError(
+                "WEBHOOK_SECRET must be 1-256 characters of letters, digits, "
+                "'_' or '-'. Telegram sends it as X-Telegram-Bot-Api-Secret-Token. "
+                "The value was not logged."
+            )
+        return path, secret
+    secret = hmac.new(token.encode(), b"calorie-bot-webhook", hashlib.sha256).hexdigest()
+    return path, secret
+
+
+def webhook_secret_matches(provided: str | None, expected: str) -> bool:
+    if not provided:
+        return False
+    try:
+        return hmac.compare_digest(provided, expected)
+    except (TypeError, ValueError):
+        return False
+
+
 def load_required_config() -> tuple[str, str, dict]:
     token = validate_telegram_token(require_env("TELEGRAM_TOKEN"))
     gemini_key = validate_gemini_key(require_env("GEMINI_KEY"))
@@ -244,23 +304,24 @@ def load_required_config() -> tuple[str, str, dict]:
     return token, gemini_key, creds
 
 
-def _register_runtime_secrets(token: str, gemini_key: str, creds: dict) -> None:
-    register_secret(token)
-    secret_part = token.split(":", 1)[1]
-    register_secret(secret_part)
-    register_secret(quote(token, safe=""))
-    register_secret(gemini_key)
-    register_secret(os.environ.get("GOOGLE_CREDS", ""))
-    register_secret(str(creds.get("private_key", "")))
+def _register_runtime_secrets(token: str, gemini_key: str, creds: dict, webhook_secret: str) -> None:
+    register_configured_secret(token)
+    if ":" in token:
+        register_configured_secret(token.split(":", 1)[1])
+    register_configured_secret(gemini_key)
+    register_configured_secret(os.environ.get("GOOGLE_CREDS", ""))
+    register_configured_secret(str(creds.get("private_key", "")))
+    register_configured_secret(webhook_secret)
 
 
 install_redaction()
 try:
     TELEGRAM_TOKEN, GEMINI_KEY, creds_dict = load_required_config()
+    WEBHOOK_PATH, WEBHOOK_SECRET_TOKEN = derive_webhook_credentials(TELEGRAM_TOKEN)
 except ConfigError as exc:
     print(f"❌ {exc}")
     raise SystemExit(1) from None
-_register_runtime_secrets(TELEGRAM_TOKEN, GEMINI_KEY, creds_dict)
+_register_runtime_secrets(TELEGRAM_TOKEN, GEMINI_KEY, creds_dict, WEBHOOK_SECRET_TOKEN)
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 client_ai = genai.Client(api_key=GEMINI_KEY)
@@ -871,16 +932,14 @@ def handle_text_fallback(message):
     )
     bot.reply_to(message, feedback, parse_mode="Markdown")
 
-# Use the token as part of the webhook path so the endpoint can't be
-# guessed/spammed by someone who doesn't already know your bot token.
-# Do not print WEBHOOK_PATH: it is the bot token. Logs show [REDACTED] instead.
+# The path is fixed. Render's edge logs the raw path before this app runs, so
+# it must not contain the bot token or the webhook secret. Telegram proves the
+# caller with X-Telegram-Bot-Api-Secret-Token, set via set_webhook(secret_token=...).
 # NOTE (future improvement): Render's free tier spins this instance down after
 # ~15 min of no inbound HTTP traffic. This webhook fix resolves the 409 polling
 # conflict, but does NOT prevent spin-down/cold-start on its own. To keep the
 # instance warm, set up an external uptime pinger (e.g. UptimeRobot, or a cron
 # job) hitting the "/" route every ~10 minutes. Not implemented yet — revisit later.
-
-WEBHOOK_PATH = f"/webhook/{TELEGRAM_TOKEN}"
 
 app = Flask(__name__)
 
@@ -891,6 +950,9 @@ def home():
 @app.route(WEBHOOK_PATH, methods=['POST'])
 def telegram_webhook():
     if request.headers.get('content-type') != 'application/json':
+        abort(403)
+    provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+    if not webhook_secret_matches(provided, WEBHOOK_SECRET_TOKEN):
         abort(403)
     update = telebot.types.Update.de_json(request.get_data().decode('utf-8'))
     bot.process_new_updates([update])
@@ -908,17 +970,17 @@ def _startup_failure(exc: BaseException) -> None:
     raise SystemExit(1) from None
 
 def serve() -> None:
-    init_sheet()
+    # Every env check finishes before the sheet client or Telegram is contacted.
     external_url = validate_render_external_url(os.environ.get("RENDER_EXTERNAL_URL"))
     port = validate_port(os.environ.get("PORT"))
+    init_sheet()
     full_webhook_url = f"{external_url}{WEBHOOK_PATH}"
 
     # Always clear any old webhook/polling state before registering the new
     # one, so a stale hook from a previous deploy can't collide with this one.
     bot.remove_webhook()
-    bot.set_webhook(url=full_webhook_url)
-    # The path is the bot token. Log the host only.
-    print(f"✅ Webhook registered at {external_url}/webhook/[REDACTED]")
+    bot.set_webhook(url=full_webhook_url, secret_token=WEBHOOK_SECRET_TOKEN)
+    print(f"✅ Webhook registered at {full_webhook_url}")
 
     # Populates the "/" command menu shown in the Telegram chat UI (tap the
     # icon next to the message box, or type "/" to see it pop up). This is

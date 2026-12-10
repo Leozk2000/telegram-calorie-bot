@@ -10,22 +10,29 @@ releases.
 - Chat error replies no longer include exception text. A failed Telegram file
   download puts the bot token in the `requests` error, and that text was being
   sent to the chat and printed in the logs.
-- Log lines, access logs, and uncaught tracebacks are redacted. The bot token,
-  Gemini key, and service-account private key are removed, along with
-  token-shaped strings and private-key blocks.
-- Startup rejects a missing or malformed `TELEGRAM_TOKEN`, `GEMINI_KEY`,
-  `GOOGLE_CREDS`, `RENDER_EXTERNAL_URL`, or `PORT` without printing the value.
+- The webhook path is `/webhook` and no longer contains the bot token.
+  Render's edge logs record the raw path. Startup calls `set_webhook` with a
+  `secret_token` (HMAC-SHA256 of `TELEGRAM_TOKEN`, or `WEBHOOK_SECRET` when
+  set). Requests without a matching `X-Telegram-Bot-Api-Secret-Token` get 403.
+- Log lines, Flask's exception log, and uncaught tracebacks from the main
+  thread and worker threads are redacted. The configured bot token, Gemini
+  key, and service-account private key are removed by literal match, including
+  each line of the private key.
+- Startup requires `TELEGRAM_TOKEN`, `GEMINI_KEY`, and `GOOGLE_CREDS` to be
+  non-empty, and checks `RENDER_EXTERNAL_URL` and `PORT` before any network
+  call. Those errors do not print the value. `PORT` still defaults to 10000.
 - After this is deployed, rotate `TELEGRAM_TOKEN` in BotFather and update it
-  on Render. The previous token may already be in a chat transcript or in
-  Render logs.
+  on Render. Old webhook URLs that contained the token are in Render logs.
 
 ### Changed
 - The ignore file is `.gitignore` (it was previously named `gitignore`, so
   git was not applying it).
 - Direct dependencies are pinned in `requirements.txt`.
-- Python is pinned to 3.14.3 in `.python-version`, which Render reads. That
-  is the interpreter Render already assigns to a service created in
-  September 2026.
+- Python is pinned to 3.14.3 in `.python-version`, which Render reads when
+  the dashboard `PYTHON_VERSION` is unset. That is the interpreter a service
+  created in September 2026 already runs. Render's default for services
+  created later is 3.14.10; a dashboard `PYTHON_VERSION` overrides the file,
+  so it must be unset or set to 3.14.3.
 
 ## [1.1.0] - 2026-09-11
 
