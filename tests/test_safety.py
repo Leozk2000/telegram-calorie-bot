@@ -8,6 +8,7 @@ redaction is removed.
 import logging
 import sys
 import threading
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -350,40 +351,89 @@ def test_missing_port_defaults_and_bad_port_omits_the_value():
     assert "PORT" in str(excinfo.value)
 
 
-def test_render_url_is_normalised_not_rejected():
-    assert (
-        main.validate_render_external_url("https://calorie-bot.onrender.com/")
-        == "https://calorie-bot.onrender.com"
-    )
-    assert (
-        main.validate_render_external_url("  https://calorie-bot.onrender.com  ")
-        == "https://calorie-bot.onrender.com"
-    )
-    assert (
-        main.validate_render_external_url("calorie-bot.onrender.com")
-        == "https://calorie-bot.onrender.com"
-    )
-    assert (
-        main.validate_render_external_url("calorie-bot.onrender.com/")
-        == "https://calorie-bot.onrender.com"
-    )
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("calorie-bot.onrender.com", "https://calorie-bot.onrender.com/webhook"),
+        ("calorie-bot.onrender.com/", "https://calorie-bot.onrender.com/webhook"),
+        ("https://calorie-bot.onrender.com/", "https://calorie-bot.onrender.com/webhook"),
+        ("  calorie-bot.onrender.com/  ", "https://calorie-bot.onrender.com/webhook"),
+        ("HTTPS://Example.Test", "https://Example.Test/webhook"),
+        ("[2001:db8::1]:443", "https://[2001:db8::1]:443/webhook"),
+        ("host:443", "https://host:443/webhook"),
+        ("user@SENTINEL.example", None),
+        (":SENTINEL@example.test", None),
+        ("user:SENTINEL@example.test", None),
+        ("javascript:SENTINEL", None),
+        ("https:example.test", None),
+        ("https:/host", None),
+        ("host:abc", None),
+        ("host:99999", None),
+        ("bad host.example", None),
+        ("https://h/path", None),
+        ("?q", None),
+        ("#f", None),
+        ("//host", None),
+        ("http://SENTINEL.example", None),
+        ("https://SENTINEL.example:abc", None),
+        ("https://bad\x01host.example", None),
+    ],
+)
+def test_render_external_url_table(raw, expected, capsys):
+    if expected is None:
+        with pytest.raises(main.ConfigError) as excinfo:
+            main.validate_render_external_url(raw)
+        message = str(excinfo.value)
+        rendered = "".join(traceback.format_exception(excinfo.type, excinfo.value, excinfo.tb))
+        assert raw not in message
+        assert raw not in rendered
+        assert "SENTINEL" not in message
+        assert "SENTINEL" not in rendered
+        assert excinfo.value.__cause__ is None
+    else:
+        assert main.validate_render_external_url(raw) == expected
+    captured = capsys.readouterr()
+    assert "SENTINEL" not in captured.out
+    assert "SENTINEL" not in captured.err
+
+
+def test_webhook_registered_log_line_is_exact(monkeypatch, capsys):
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "example.onrender.com/")
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.setattr(main, "init_sheet", lambda: None)
+    monkeypatch.setattr(main, "load_cache", lambda: None)
+    monkeypatch.setattr(main, "run_flask", lambda port: None)
+    monkeypatch.setattr(main.bot, "remove_webhook", lambda: None)
+    monkeypatch.setattr(main.bot, "set_my_commands", lambda commands: None)
+    seen = {}
+
+    def set_webhook(url, secret_token=None, **kwargs):
+        seen["url"] = url
+        return True
+
+    monkeypatch.setattr(main.bot, "set_webhook", set_webhook)
+    main.serve()
+    assert seen["url"] == "https://example.onrender.com/webhook"
+    assert "✅ Webhook registered at https://example.onrender.com/webhook" in capsys.readouterr().out.splitlines()
+
+
+def test_bad_port_valueerror_does_not_reach_serve_output(monkeypatch, capsys):
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://SENTINEL.example:abc")
+    monkeypatch.setattr(main, "init_sheet", lambda: (_ for _ in ()).throw(AssertionError("network")))
     with pytest.raises(main.ConfigError) as excinfo:
-        main.validate_render_external_url(None)
-    assert "RENDER_EXTERNAL_URL" in str(excinfo.value)
-
-    http_value = "http://SENTINEL-http.example"
-    with pytest.raises(main.ConfigError) as http_error:
-        main.validate_render_external_url(http_value)
-    assert "SENTINEL" not in str(http_error.value)
-
-    other_scheme = "ftp://SENTINEL-ftp.example"
-    with pytest.raises(main.ConfigError) as scheme_error:
-        main.validate_render_external_url(other_scheme)
-    assert "SENTINEL" not in str(scheme_error.value)
-
-    with pytest.raises(main.ConfigError) as host_error:
-        main.validate_render_external_url("https://")
-    assert "https://" not in str(host_error.value)
+        main.serve()
+    rendered = "".join(traceback.format_exception(excinfo.type, excinfo.value, excinfo.tb))
+    printed = f"❌ {excinfo.value}"
+    assert excinfo.value.__cause__ is None
+    assert "SENTINEL" not in printed
+    assert "abc" not in printed
+    assert "SENTINEL" not in rendered
+    assert "could not be cast" not in rendered
+    captured = capsys.readouterr()
+    assert "SENTINEL" not in captured.out
+    assert "SENTINEL" not in captured.err
+    assert "abc" not in captured.out
+    assert "abc" not in captured.err
 
 
 def test_render_url_userinfo_is_rejected_before_io_and_not_printed(monkeypatch, capsys):

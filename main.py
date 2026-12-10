@@ -9,7 +9,7 @@ import threading
 import time
 import traceback
 from datetime import datetime, timezone, timedelta
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlsplit
 import telebot
 import google.genai as genai
 import gspread
@@ -232,57 +232,71 @@ def validate_google_creds(value: str) -> dict:
     return parsed
 
 
-def _register_embedded_url_secrets(raw: str) -> None:
-    """Remember credentials embedded in a URL so a later log line cannot echo them."""
-    candidate = raw.strip()
-    if candidate.startswith("//"):
-        candidate = "https:" + candidate
-    elif "://" not in candidate:
-        candidate = "https://" + candidate
-    parsed = urlparse(candidate)
-    if parsed.username is None and parsed.password is None:
-        return
-    register_secret(raw.strip())
-    register_secret(candidate)
-    register_secret(parsed.username)
-    register_secret(parsed.password)
+_RENDER_URL_MISSING = (
+    "RENDER_EXTERNAL_URL is not set. Render sets this automatically for "
+    "Web Services. If it's missing, confirm this is running as a Web "
+    "Service and not a background worker."
+)
+_RENDER_URL_REJECTED = (
+    "RENDER_EXTERNAL_URL must be an https URL with a host and optional port. "
+    "The value was not logged."
+)
+_SCHEME_LIKE_RE = re.compile(r"^([A-Za-z]+):(.*)$")
+_PLAIN_HOST_RE = re.compile(r"^[^\s:/?#@]+(?::\d+)?$")
+_IPV6_HOST_RE = re.compile(r"^\[[0-9A-Fa-f:.]+\](?::\d+)?$")
+
+
+def _reject_render_url() -> None:
+    raise ConfigError(_RENDER_URL_REJECTED) from None
 
 
 def validate_render_external_url(value: str | None) -> str:
-    """Normalise Render's external URL into an https URL with no credentials.
+    """Return https://<netloc>/webhook, or raise ConfigError.
 
-    A bare host is treated as https. http and any other scheme are rejected,
-    as is userinfo (user:password@host). The error never includes the value.
+    A plain host or host:port is prefixed with https://. A scheme-like
+    '<letters>:' prefix that is not https:// is rejected, as are credentials,
+    a non-numeric or out-of-range port, a path, a query, and a fragment.
+    The message never includes the input.
     """
     if value is None or not str(value).strip():
-        raise ConfigError(
-            "RENDER_EXTERNAL_URL is not set. Render sets this automatically for "
-            "Web Services. If it's missing, confirm this is running as a Web "
-            "Service and not a background worker."
-        )
-    raw = str(value).strip()
-    _register_embedded_url_secrets(raw)
-    if raw.startswith("//"):
-        raw = "https:" + raw
-    elif "://" not in raw:
-        raw = "https://" + raw
-    parsed = urlparse(raw)
+        raise ConfigError(_RENDER_URL_MISSING) from None
+    raw = str(value).strip().rstrip("/")
+    if not raw:
+        raise ConfigError(_RENDER_URL_MISSING) from None
+    if "://" not in raw:
+        scheme_like = _SCHEME_LIKE_RE.match(raw)
+        if scheme_like:
+            name, rest = scheme_like.group(1), scheme_like.group(2)
+            # host:443 is a port. https:example and host:abc are not.
+            if name.lower() != "https" and rest.isdigit():
+                raw = "https://" + raw
+            else:
+                _reject_render_url()
+        elif _IPV6_HOST_RE.fullmatch(raw) or _PLAIN_HOST_RE.fullmatch(raw):
+            raw = "https://" + raw
+        else:
+            _reject_render_url()
+    parsed = urlsplit(raw)
     if (parsed.scheme or "").lower() != "https":
-        raise ConfigError(
-            "RENDER_EXTERNAL_URL must use https. The value was not logged."
-        )
+        _reject_render_url()
     if parsed.username is not None or parsed.password is not None:
-        raise ConfigError(
-            "RENDER_EXTERNAL_URL must not include credentials. The value was not logged."
-        )
+        _reject_render_url()
     host = parsed.hostname
-    if not host:
-        raise ConfigError(
-            "RENDER_EXTERNAL_URL is missing a host. The value was not logged."
-        )
-    port = f":{parsed.port}" if parsed.port else ""
-    path = (parsed.path or "").rstrip("/")
-    return f"https://{host}{port}{path}"
+    if not host or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        _reject_render_url()
+    try:
+        port = parsed.port
+    except ValueError:
+        _reject_render_url()
+    if port is not None and not 1 <= port <= 65535:
+        _reject_render_url()
+    if parsed.path not in ("", "/"):
+        _reject_render_url()
+    if parsed.query or parsed.fragment:
+        _reject_render_url()
+    if not parsed.netloc:
+        _reject_render_url()
+    return "https://" + parsed.netloc + "/webhook"
 
 
 def validate_port(value: str | None) -> int:
@@ -1013,18 +1027,15 @@ def _startup_failure(exc: BaseException) -> None:
 
 def serve() -> None:
     # Every env check finishes before the sheet client or Telegram is contacted.
-    external_url = validate_render_external_url(os.environ.get("RENDER_EXTERNAL_URL"))
+    full_webhook_url = validate_render_external_url(os.environ.get("RENDER_EXTERNAL_URL"))
     port = validate_port(os.environ.get("PORT"))
     init_sheet()
-    full_webhook_url = f"{external_url}{WEBHOOK_PATH}"
 
     # Always clear any old webhook/polling state before registering the new
     # one, so a stale hook from a previous deploy can't collide with this one.
     bot.remove_webhook()
     bot.set_webhook(url=full_webhook_url, secret_token=WEBHOOK_SECRET_TOKEN)
-    # Log only the normalised https host plus /webhook. Userinfo never reaches
-    # this string; redact_secrets still runs in case a configured secret does.
-    print(redact_secrets(f"✅ Webhook registered at {full_webhook_url}"))
+    print(f"✅ Webhook registered at {full_webhook_url}")
 
     # Populates the "/" command menu shown in the Telegram chat UI (tap the
     # icon next to the message box, or type "/" to see it pop up). This is
