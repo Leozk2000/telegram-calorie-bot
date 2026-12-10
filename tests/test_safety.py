@@ -359,9 +359,52 @@ def test_render_url_is_normalised_not_rejected():
         main.validate_render_external_url("  https://calorie-bot.onrender.com  ")
         == "https://calorie-bot.onrender.com"
     )
+    assert (
+        main.validate_render_external_url("calorie-bot.onrender.com")
+        == "https://calorie-bot.onrender.com"
+    )
+    assert (
+        main.validate_render_external_url("calorie-bot.onrender.com/")
+        == "https://calorie-bot.onrender.com"
+    )
     with pytest.raises(main.ConfigError) as excinfo:
         main.validate_render_external_url(None)
     assert "RENDER_EXTERNAL_URL" in str(excinfo.value)
+
+    http_value = "http://SENTINEL-http.example"
+    with pytest.raises(main.ConfigError) as http_error:
+        main.validate_render_external_url(http_value)
+    assert "SENTINEL" not in str(http_error.value)
+
+    other_scheme = "ftp://SENTINEL-ftp.example"
+    with pytest.raises(main.ConfigError) as scheme_error:
+        main.validate_render_external_url(other_scheme)
+    assert "SENTINEL" not in str(scheme_error.value)
+
+    with pytest.raises(main.ConfigError) as host_error:
+        main.validate_render_external_url("https://")
+    assert "https://" not in str(host_error.value)
+
+
+def test_render_url_userinfo_is_rejected_before_io_and_not_printed(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(main, "init_sheet", lambda: calls.append("sheet"))
+    monkeypatch.setattr(main, "load_cache", lambda: None)
+    monkeypatch.setattr(main, "run_flask", lambda port: None)
+    monkeypatch.setattr(main.bot, "remove_webhook", lambda: None)
+    monkeypatch.setattr(main.bot, "set_webhook", lambda *args, **kwargs: True)
+    monkeypatch.setattr(main.bot, "set_my_commands", lambda commands: None)
+    monkeypatch.setenv(
+        "RENDER_EXTERNAL_URL",
+        "https://user:SENTINEL9f3aPASSWORD@example.test",
+    )
+    with pytest.raises(main.ConfigError) as excinfo:
+        main.serve()
+    assert calls == []
+    assert "SENTINEL" not in str(excinfo.value)
+    captured = capsys.readouterr()
+    assert "SENTINEL" not in captured.out
+    assert "SENTINEL" not in captured.err
 
 
 def test_missing_env_names_the_variable(monkeypatch):

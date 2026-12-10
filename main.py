@@ -9,7 +9,7 @@ import threading
 import time
 import traceback
 from datetime import datetime, timezone, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 import telebot
 import google.genai as genai
 import gspread
@@ -232,15 +232,57 @@ def validate_google_creds(value: str) -> dict:
     return parsed
 
 
+def _register_embedded_url_secrets(raw: str) -> None:
+    """Remember credentials embedded in a URL so a later log line cannot echo them."""
+    candidate = raw.strip()
+    if candidate.startswith("//"):
+        candidate = "https:" + candidate
+    elif "://" not in candidate:
+        candidate = "https://" + candidate
+    parsed = urlparse(candidate)
+    if parsed.username is None and parsed.password is None:
+        return
+    register_secret(raw.strip())
+    register_secret(candidate)
+    register_secret(parsed.username)
+    register_secret(parsed.password)
+
+
 def validate_render_external_url(value: str | None) -> str:
-    """Accept the URL Render sets and normalise it. Do not reject its shape."""
+    """Normalise Render's external URL into an https URL with no credentials.
+
+    A bare host is treated as https. http and any other scheme are rejected,
+    as is userinfo (user:password@host). The error never includes the value.
+    """
     if value is None or not str(value).strip():
         raise ConfigError(
             "RENDER_EXTERNAL_URL is not set. Render sets this automatically for "
             "Web Services. If it's missing, confirm this is running as a Web "
             "Service and not a background worker."
         )
-    return str(value).strip().rstrip("/")
+    raw = str(value).strip()
+    _register_embedded_url_secrets(raw)
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if (parsed.scheme or "").lower() != "https":
+        raise ConfigError(
+            "RENDER_EXTERNAL_URL must use https. The value was not logged."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ConfigError(
+            "RENDER_EXTERNAL_URL must not include credentials. The value was not logged."
+        )
+    host = parsed.hostname
+    if not host:
+        raise ConfigError(
+            "RENDER_EXTERNAL_URL is missing a host. The value was not logged."
+        )
+    port = f":{parsed.port}" if parsed.port else ""
+    path = (parsed.path or "").rstrip("/")
+    return f"https://{host}{port}{path}"
 
 
 def validate_port(value: str | None) -> int:
@@ -980,7 +1022,9 @@ def serve() -> None:
     # one, so a stale hook from a previous deploy can't collide with this one.
     bot.remove_webhook()
     bot.set_webhook(url=full_webhook_url, secret_token=WEBHOOK_SECRET_TOKEN)
-    print(f"✅ Webhook registered at {full_webhook_url}")
+    # Log only the normalised https host plus /webhook. Userinfo never reaches
+    # this string; redact_secrets still runs in case a configured secret does.
+    print(redact_secrets(f"✅ Webhook registered at {full_webhook_url}"))
 
     # Populates the "/" command menu shown in the Telegram chat UI (tap the
     # icon next to the message box, or type "/" to see it pop up). This is

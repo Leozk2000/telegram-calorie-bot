@@ -20,7 +20,9 @@ releases.
   each line of the private key.
 - Startup requires `TELEGRAM_TOKEN`, `GEMINI_KEY`, and `GOOGLE_CREDS` to be
   non-empty, and checks `RENDER_EXTERNAL_URL` and `PORT` before any network
-  call. Those errors do not print the value. `PORT` still defaults to 10000.
+  call. A bare `RENDER_EXTERNAL_URL` host is treated as `https://`. `http://`,
+  other schemes, and embedded credentials are rejected without printing the
+  value. `PORT` still defaults to 10000.
 - After this is deployed, rotate `TELEGRAM_TOKEN` in BotFather and update it
   on Render. Old webhook URLs that contained the token are in Render logs.
 

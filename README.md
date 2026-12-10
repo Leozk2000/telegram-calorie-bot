@@ -155,7 +155,9 @@ workflows, which auto-disable after 60 days of repo inactivity).
 | `WEBHOOK_SECRET` | No | Optional replacement for the derived webhook header secret. 1-256 characters: letters, digits, `_`, `-`. |
 
 `TELEGRAM_TOKEN`, `GEMINI_KEY`, and `GOOGLE_CREDS` must be set and non-empty.
-`RENDER_EXTERNAL_URL` must be set; a trailing slash is stripped. Startup
+`RENDER_EXTERNAL_URL` must be set. A bare host such as `calorie-bot.onrender.com`
+is treated as `https://`. `http://` and any other scheme are rejected, and so
+is a username or password in the URL. A trailing slash is stripped. Startup
 checks these before it contacts Google or Telegram, and the error does not
 print the value. When a handler fails later, the chat gets a short message
 and the details stay in the logs with secrets removed.
