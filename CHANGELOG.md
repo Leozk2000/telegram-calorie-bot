@@ -4,6 +4,38 @@ All notable changes to this project are documented here. Dates reflect when
 changes were made during development, not necessarily separate public
 releases.
 
+## [Unreleased]
+
+### Security
+- Chat error replies no longer include exception text. A failed Telegram file
+  download puts the bot token in the `requests` error, and that text was being
+  sent to the chat and printed in the logs.
+- The webhook path is `/webhook` and no longer contains the bot token.
+  Render's edge logs record the raw path. Startup calls `set_webhook` with a
+  `secret_token` (HMAC-SHA256 of `TELEGRAM_TOKEN`, or `WEBHOOK_SECRET` when
+  set). Requests without a matching `X-Telegram-Bot-Api-Secret-Token` get 403.
+- Log lines, Flask's exception log, and uncaught tracebacks from the main
+  thread and worker threads are redacted. The configured bot token, Gemini
+  key, and service-account private key are removed by literal match, including
+  each line of the private key.
+- Startup requires `TELEGRAM_TOKEN`, `GEMINI_KEY`, and `GOOGLE_CREDS` to be
+  non-empty, and checks `RENDER_EXTERNAL_URL` and `PORT` before any network
+  call. A bare host or `host:port` becomes `https://<host>/webhook`. Any other
+  scheme, credentials, path, query, fragment, or bad port is rejected without
+  printing the value. `PORT` still defaults to 10000.
+- After this is deployed, rotate `TELEGRAM_TOKEN` in BotFather and update it
+  on Render. Old webhook URLs that contained the token are in Render logs.
+
+### Changed
+- The ignore file is `.gitignore` (it was previously named `gitignore`, so
+  git was not applying it).
+- Direct dependencies are pinned in `requirements.txt`.
+- Python is pinned to 3.14.3 in `.python-version`, which Render reads when
+  the dashboard `PYTHON_VERSION` is unset. That is the interpreter a service
+  created in September 2026 already runs. Render's default for services
+  created later is 3.14.10; a dashboard `PYTHON_VERSION` overrides the file,
+  so it must be unset or set to 3.14.3.
+
 ## [1.1.0] - 2026-09-11
 
 ### Added

@@ -86,7 +86,7 @@ account that only your bot uses, separate from your personal Google login.
 2. On [Render](https://render.com/), click **New → Web Service** and connect
    your GitHub repo.
 3. Configure the service:
-   - **Environment**: Python 3
+   - **Environment**: Python 3. The version is pinned in `.python-version`, which Render reads.
    - **Build Command**: `pip install -r requirements.txt`
    - **Start Command**: `python main.py`
    - **Instance Type**: Free
@@ -101,11 +101,15 @@ account that only your bot uses, separate from your personal Google login.
    `RENDER_EXTERNAL_URL` is set automatically by Render — you don't need to add it.
 5. Deploy. On a successful boot, the logs should show:
    ```
-   ✅ Webhook registered at https://your-service-name.onrender.com/webhook/<token>
+   ✅ Webhook registered at https://your-service-name.onrender.com/webhook
    ✅ Command menu registered
    ✅ Cache loaded: N rows
    🚀 Bot server running via webhook (no polling, no 409 conflicts)...
    ```
+   The webhook path does not contain the bot token. Telegram sends
+   `X-Telegram-Bot-Api-Secret-Token` on each update, and the app rejects
+   anything else. That secret is derived from `TELEGRAM_TOKEN` unless you set
+   `WEBHOOK_SECRET`.
 6. Message your bot on Telegram — try `/total` or send a food photo.
 
 ## 5. Keep it awake (Render free tier spins down after ~15 min idle)
@@ -147,7 +151,17 @@ workflows, which auto-disable after 60 days of repo inactivity).
 | `GEMINI_KEY` | Yes | Gemini API key from Google AI Studio |
 | `GOOGLE_CREDS` | Yes | Full JSON contents of your Google service account key |
 | `RENDER_EXTERNAL_URL` | Auto (Render sets this) | Your service's live HTTPS URL |
-| `PORT` | Auto (Render sets this) | Port Flask listens on |
+| `PORT` | Auto (Render sets this) | Port Flask listens on. Defaults to 10000 when unset. A non-numeric value stops the process. |
+| `WEBHOOK_SECRET` | No | Optional replacement for the derived webhook header secret. 1-256 characters: letters, digits, `_`, `-`. |
+
+`TELEGRAM_TOKEN`, `GEMINI_KEY`, and `GOOGLE_CREDS` must be set and non-empty.
+`RENDER_EXTERNAL_URL` must be a host, or `https://` plus that host. A bare
+host or `host:port` is prefixed with `https://`. Another scheme, a username
+or password, a path, a query, or a fragment is rejected. The webhook URL is
+`https://` plus that host plus `/webhook`. A trailing slash is stripped.
+Startup checks these before it contacts Google or Telegram, and the error
+does not print the value. When a handler fails later, the chat gets a short
+message and the details stay in the logs with secrets removed.
 
 ## Known limitations
 
@@ -160,6 +174,17 @@ workflows, which auto-disable after 60 days of repo inactivity).
 - AI calorie estimates from a single photo carry real margin of error,
   especially for complex/mixed plates — see `ideas.txt` for mitigation ideas
   under consideration.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The tests use fake tokens only. They check handler failures, excepthooks,
+Flask and Werkzeug logs, a bare private-key line, and that `/webhook` rejects
+a missing or wrong `X-Telegram-Bot-Api-Secret-Token`.
 
 ## License
 

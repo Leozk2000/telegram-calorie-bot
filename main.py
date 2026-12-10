@@ -1,8 +1,15 @@
 import os
 import json
+import hashlib
+import hmac
+import logging
 import re
+import sys
+import threading
 import time
+import traceback
 from datetime import datetime, timezone, timedelta
+from urllib.parse import quote, urlsplit
 import telebot
 import google.genai as genai
 import gspread
@@ -14,18 +21,377 @@ import matplotlib
 matplotlib.use("Agg")  # headless backend - no display available on Render
 import matplotlib.pyplot as plt
 
-# 1. Fetch credentials securely from Render's Environment Variables
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN")
-GEMINI_KEY = os.environ.get("GEMINI_KEY")
-GOOGLE_CREDS_JSON = os.environ.get("GOOGLE_CREDS")
+# Secrets are scrubbed from logs and tracebacks. The Telegram file URL has to
+# contain the bot token, and requests puts that URL in the exception text.
+_SECRETS: list[str] = []
+_MIN_SECRET_LEN = 16
+_TOKEN_RE = re.compile(r"\d{6,}(?::|%3A)[A-Za-z0-9_-]{20,}", re.IGNORECASE)
+_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:key|api_key|access_token|token|secret)=)[^&\s\"']+"
+)
+_TELEGRAM_TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{20,}$")
+_GEMINI_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{20,}$")
+_REDACTION_INSTALLED = False
+
+PHOTO_ERROR_TEXT = "❌ Sorry, I couldn't process that meal photo. Please try again in a moment."
+PRICE_ERROR_TEXT = "❌ Couldn't save the price to the sheet. Please try again in a moment."
+DELETE_ERROR_TEXT = "❌ Couldn't delete that entry. Please try again in a moment."
+REFRESH_ERROR_TEXT = "❌ Couldn't refresh the cache. Please try again in a moment."
+TOTAL_ERROR_TEXT = "❌ Couldn't compute your daily total. Please try again in a moment."
+GRAPH_DAILY_ERROR_TEXT = "❌ Couldn't build the daily graph. Please try again in a moment."
+GRAPH_WEEKLY_ERROR_TEXT = "❌ Couldn't build the weekly graph. Please try again in a moment."
+
+
+class ConfigError(RuntimeError):
+    """Startup configuration is missing or malformed.
+
+    The message names the variable and what is wrong with it. It never includes
+    the value.
+    """
+
+
+def register_secret(value: str | None) -> None:
+    if not value or len(value) < _MIN_SECRET_LEN:
+        return
+    if value not in _SECRETS:
+        _SECRETS.append(value)
+
+
+def register_configured_secret(value: str | None) -> None:
+    """Register a configured secret and each of its lines.
+
+    PEM regexes only match a full BEGIN/END block. A traceback can contain
+    one base64 line of the service-account key on its own, so each line is
+    registered and removed by literal match.
+    """
+    if not value:
+        return
+    register_secret(value)
+    encoded = quote(value, safe="")
+    if encoded != value:
+        register_secret(encoded)
+    for line in value.splitlines():
+        piece = line.strip()
+        if piece and piece != value:
+            register_secret(piece)
+
+
+def redact_secrets(text: str) -> str:
+    """Remove known secrets and token-shaped strings from log text."""
+    if not isinstance(text, str) or not text:
+        return text
+    redacted = text
+    for secret in sorted(_SECRETS, key=len, reverse=True):
+        if secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    redacted = _PEM_RE.sub("[REDACTED]", redacted)
+    redacted = _TOKEN_RE.sub("[REDACTED]", redacted)
+    redacted = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", redacted)
+    return redacted
+
+
+class _RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        redacted = redact_secrets(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = ()
+        if record.exc_info and record.exc_info[0] is not None:
+            exc_text = record.exc_text or "".join(traceback.format_exception(*record.exc_info))
+            record.exc_text = redact_secrets(exc_text)
+        return True
+
+
+def _write_redacted_traceback(exc_type, exc, tb) -> None:
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    sys.stderr.write(redact_secrets(text))
+    if not text.endswith("\n"):
+        sys.stderr.write("\n")
+
+
+def _redacting_excepthook(exc_type, exc, tb) -> None:
+    _write_redacted_traceback(exc_type, exc, tb)
+
+
+def _redacting_threading_excepthook(args: threading.ExceptHookArgs) -> None:
+    _write_redacted_traceback(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def install_redaction() -> None:
+    """Scrub secrets from every log record and from uncaught tracebacks.
+
+    Filters on a parent logger do not apply to children, and libraries log
+    under their own names (werkzeug, TeleBot, urllib3, google_genai, httpcore).
+    Wrapping Logger.handle covers a record once, whichever logger emits it,
+    including Flask's "Exception on ..." line. sys.excepthook does not run
+    for threads, so threading.excepthook is set too.
+    """
+    global _REDACTION_INSTALLED
+    if _REDACTION_INSTALLED:
+        return
+    _REDACTION_INSTALLED = True
+    sys.excepthook = _redacting_excepthook
+    threading.excepthook = _redacting_threading_excepthook
+    redactor = _RedactingFilter()
+    original_handle = logging.Logger.handle
+
+    def handle(self, record):
+        redactor.filter(record)
+        return original_handle(self, record)
+
+    logging.Logger.handle = handle
+
+
+def log_failure(prefix: str, exc: BaseException) -> None:
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    print(f"{prefix}\n{redact_secrets(detail)}")
+
+
+def reply_failure(message, friendly: str, exc: BaseException, log_prefix: str) -> None:
+    """Log a redacted traceback and send the user a fixed message."""
+    log_failure(log_prefix, exc)
+    try:
+        bot.reply_to(message, friendly)
+    except Exception as reply_error:
+        log_failure("⚠️ Failed to send the error reply:", reply_error)
+
+
+def require_env(name: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        raise ConfigError(
+            f"{name} is missing or empty. Set it in the environment and restart."
+        )
+    return raw.strip()
+
+
+def validate_telegram_token(value: str) -> str:
+    token = value.strip()
+    if not token:
+        raise ConfigError(
+            "TELEGRAM_TOKEN is missing or empty. Set it in the environment and restart."
+        )
+    if not _TELEGRAM_TOKEN_RE.fullmatch(token):
+        print(
+            "⚠️ TELEGRAM_TOKEN is set but does not match the usual BotFather shape. "
+            "The value was not logged."
+        )
+    return token
+
+
+def validate_gemini_key(value: str) -> str:
+    key = value.strip()
+    if not key:
+        raise ConfigError(
+            "GEMINI_KEY is missing or empty. Set it in the environment and restart."
+        )
+    if not _GEMINI_KEY_RE.fullmatch(key):
+        print(
+            "⚠️ GEMINI_KEY is set but does not look like a single API key token. "
+            "The value was not logged."
+        )
+    return key
+
+
+def validate_google_creds(value: str) -> dict:
+    raw = value.strip()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ConfigError(
+            "GOOGLE_CREDS is not valid JSON. Paste the service account key as "
+            "one JSON object. The value was not logged."
+        ) from None
+    if not isinstance(parsed, dict):
+        raise ConfigError("GOOGLE_CREDS must be a JSON object. The value was not logged.")
+    required = ("client_email", "private_key", "token_uri")
+    if parsed.get("type") != "service_account" or any(not parsed.get(key) for key in required):
+        raise ConfigError(
+            "GOOGLE_CREDS is not a Google service account key. Expected "
+            "type=service_account plus client_email, private_key, and token_uri. "
+            "The value was not logged."
+        )
+    email = parsed["client_email"]
+    private_key = parsed["private_key"]
+    if not isinstance(email, str) or "@" not in email or any(ch.isspace() for ch in email):
+        raise ConfigError(
+            "GOOGLE_CREDS client_email is missing or malformed. The value was not logged."
+        )
+    if not isinstance(private_key, str) or "PRIVATE KEY" not in private_key:
+        raise ConfigError(
+            "GOOGLE_CREDS private_key is missing or malformed. The value was not logged."
+        )
+    return parsed
+
+
+_RENDER_URL_MISSING = (
+    "RENDER_EXTERNAL_URL is not set. Render sets this automatically for "
+    "Web Services. If it's missing, confirm this is running as a Web "
+    "Service and not a background worker."
+)
+_RENDER_URL_REJECTED = (
+    "RENDER_EXTERNAL_URL must be an https URL with a host and optional port. "
+    "The value was not logged."
+)
+_SCHEME_LIKE_RE = re.compile(r"^([A-Za-z]+):(.*)$")
+_PLAIN_HOST_RE = re.compile(r"^[^\s:/?#@]+(?::\d+)?$")
+_IPV6_HOST_RE = re.compile(r"^\[[0-9A-Fa-f:.]+\](?::\d+)?$")
+
+
+def _reject_render_url() -> None:
+    raise ConfigError(_RENDER_URL_REJECTED) from None
+
+
+def validate_render_external_url(value: str | None) -> str:
+    """Return https://<netloc>/webhook, or raise ConfigError.
+
+    A plain host or host:port is prefixed with https://. A scheme-like
+    '<letters>:' prefix that is not https:// is rejected, as are credentials,
+    a non-numeric or out-of-range port, a path, a query, and a fragment.
+    The message never includes the input.
+    """
+    if value is None or not str(value).strip():
+        raise ConfigError(_RENDER_URL_MISSING) from None
+    raw = str(value).strip().rstrip("/")
+    if not raw:
+        raise ConfigError(_RENDER_URL_MISSING) from None
+    if "://" not in raw:
+        scheme_like = _SCHEME_LIKE_RE.match(raw)
+        if scheme_like:
+            name, rest = scheme_like.group(1), scheme_like.group(2)
+            # host:443 is a port. https:example and host:abc are not.
+            if name.lower() != "https" and rest.isdigit():
+                raw = "https://" + raw
+            else:
+                _reject_render_url()
+        elif _IPV6_HOST_RE.fullmatch(raw) or _PLAIN_HOST_RE.fullmatch(raw):
+            raw = "https://" + raw
+        else:
+            _reject_render_url()
+    parsed = urlsplit(raw)
+    if (parsed.scheme or "").lower() != "https":
+        _reject_render_url()
+    if parsed.username is not None or parsed.password is not None:
+        _reject_render_url()
+    host = parsed.hostname
+    if not host or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        _reject_render_url()
+    try:
+        port = parsed.port
+    except ValueError:
+        _reject_render_url()
+    if port is not None and not 1 <= port <= 65535:
+        _reject_render_url()
+    if parsed.path not in ("", "/"):
+        _reject_render_url()
+    if parsed.query or parsed.fragment:
+        _reject_render_url()
+    if not parsed.netloc:
+        _reject_render_url()
+    return "https://" + parsed.netloc + "/webhook"
+
+
+def validate_port(value: str | None) -> int:
+    """Use 10000 when PORT is unset. Reject a non-numeric value without echoing it."""
+    if value is None or not str(value).strip():
+        return 10000
+    raw = str(value).strip()
+    if not raw.isdigit():
+        raise ConfigError(
+            "PORT is malformed. Expected an integer from 1 to 65535. "
+            "The value was not logged."
+        )
+    port = int(raw)
+    if port < 1 or port > 65535:
+        raise ConfigError(
+            "PORT is malformed. Expected an integer from 1 to 65535. "
+            "The value was not logged."
+        )
+    return port
+
+
+_WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+
+def derive_webhook_credentials(token: str, override: str | None = None) -> tuple[str, str]:
+    """Return (path, secret_token) for Telegram setWebhook.
+
+    Render's edge logs the request path before this process sees it, so the
+    path is the fixed string /webhook and never the bot token. The header
+    secret is HMAC-SHA256 of the token, or WEBHOOK_SECRET when that is set.
+    Telegram only accepts A-Z, a-z, 0-9, _ and - in secret_token.
+    """
+    path = "/webhook"
+    raw_override = override if override is not None else os.environ.get("WEBHOOK_SECRET")
+    if raw_override is not None and raw_override.strip():
+        secret = raw_override.strip()
+        if not _WEBHOOK_SECRET_RE.fullmatch(secret):
+            raise ConfigError(
+                "WEBHOOK_SECRET must be 1-256 characters of letters, digits, "
+                "'_' or '-'. Telegram sends it as X-Telegram-Bot-Api-Secret-Token. "
+                "The value was not logged."
+            )
+        return path, secret
+    secret = hmac.new(token.encode(), b"calorie-bot-webhook", hashlib.sha256).hexdigest()
+    return path, secret
+
+
+def webhook_secret_matches(provided: str | None, expected: str) -> bool:
+    if not provided:
+        return False
+    try:
+        return hmac.compare_digest(provided, expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def load_required_config() -> tuple[str, str, dict]:
+    token = validate_telegram_token(require_env("TELEGRAM_TOKEN"))
+    gemini_key = validate_gemini_key(require_env("GEMINI_KEY"))
+    creds = validate_google_creds(require_env("GOOGLE_CREDS"))
+    return token, gemini_key, creds
+
+
+def _register_runtime_secrets(token: str, gemini_key: str, creds: dict, webhook_secret: str) -> None:
+    register_configured_secret(token)
+    if ":" in token:
+        register_configured_secret(token.split(":", 1)[1])
+    register_configured_secret(gemini_key)
+    register_configured_secret(os.environ.get("GOOGLE_CREDS", ""))
+    register_configured_secret(str(creds.get("private_key", "")))
+    register_configured_secret(webhook_secret)
+
+
+install_redaction()
+try:
+    TELEGRAM_TOKEN, GEMINI_KEY, creds_dict = load_required_config()
+    WEBHOOK_PATH, WEBHOOK_SECRET_TOKEN = derive_webhook_credentials(TELEGRAM_TOKEN)
+except ConfigError as exc:
+    print(f"❌ {exc}")
+    raise SystemExit(1) from None
+_register_runtime_secrets(TELEGRAM_TOKEN, GEMINI_KEY, creds_dict, WEBHOOK_SECRET_TOKEN)
 
 bot = telebot.TeleBot(TELEGRAM_TOKEN)
 client_ai = genai.Client(api_key=GEMINI_KEY)
 
-# Authenticate Google Sheets
-creds_dict = json.loads(GOOGLE_CREDS_JSON)
-client_sheet = gspread.service_account_from_dict(creds_dict)
-sheet = client_sheet.open("Calorie Tracker Logs").sheet1
+# Opened from main() before the webhook is registered. Import does not parse
+# the private key or call Google, so tests can load this file with fake creds.
+client_sheet = None
+sheet = None
+
+
+def init_sheet() -> None:
+    global client_sheet, sheet
+    client_sheet = gspread.service_account_from_dict(creds_dict)
+    sheet = client_sheet.open("Calorie Tracker Logs").sheet1
 
 # Render's servers run in UTC by default, but we want log timestamps to
 # reflect Singapore local time (GMT+8) regardless of where the container
@@ -67,6 +433,10 @@ def download_telegram_file(file_path: str, token: str, timeout: int = 15, retrie
         Render's env var UI)
       - transient network errors / timeouts (retried with backoff)
       - non-200 responses or empty bodies
+
+    The download URL contains the bot token. requests includes that URL in
+    its exception text, so failures are logged and re-raised only after the
+    token has been redacted.
     """
     if not token or not token.strip():
         raise ValueError("TELEGRAM_TOKEN is missing or empty.")
@@ -79,7 +449,7 @@ def download_telegram_file(file_path: str, token: str, timeout: int = 15, retrie
 
     url = f"https://api.telegram.org/file/bot{clean_token}/{file_path}"
 
-    last_error = None
+    last_safe_error = "unknown error"
     for attempt in range(1, retries + 1):
         try:
             resp = requests.get(url, timeout=timeout)
@@ -91,10 +461,13 @@ def download_telegram_file(file_path: str, token: str, timeout: int = 15, retrie
                 raise ValueError("Downloaded file content is empty.")
             return resp.content
         except (requests.exceptions.RequestException, ValueError) as e:
-            last_error = e
-            print(f"⚠️ Download attempt {attempt}/{retries} failed: {e}")
+            # Drop the original exception. Its message contains the download URL.
+            last_safe_error = redact_secrets(str(e))
+            print(f"⚠️ Download attempt {attempt}/{retries} failed: {last_safe_error}")
 
-    raise RuntimeError(f"Failed to download Telegram file after {retries} attempts: {last_error}")
+    raise RuntimeError(
+        f"Failed to download Telegram file after {retries} attempts: {last_safe_error}"
+    ) from None
 
 
 def generate_content_with_retry(client, model, contents, max_attempts=3):
@@ -199,7 +572,7 @@ def handle_food_photo(message):
                     sheet_cache.append(new_row)  # keep the in-memory cache in sync
                 print("✅ Entry securely added to your Google Sheet.")
         except Exception as sheet_error:
-            print(f"⚠️ Sheets logging skipped: {sheet_error}")
+            print(f"⚠️ Sheets logging skipped: {redact_secrets(str(sheet_error))}")
             
         try:
             bot.reply_to(message, full_text, parse_mode="Markdown")
@@ -209,7 +582,10 @@ def handle_food_photo(message):
             # than crash the whole handler over a formatting glitch, fall
             # back to sending the same text with no formatting at all so the
             # user still gets their meal info.
-            print(f"⚠️ Markdown parse failed ({markdown_error}); resending as plain text.")
+            print(
+                "⚠️ Markdown parse failed "
+                f"({redact_secrets(str(markdown_error))}); resending as plain text."
+            )
             bot.reply_to(message, full_text)
 
         # Follow up asking for the price, but only if we know which row to
@@ -224,15 +600,9 @@ def handle_food_photo(message):
             bot.register_next_step_handler(prompt_msg, handle_price_reply, logged_row)
         
     except Exception as e:
-        import traceback
-        error_details = traceback.format_exc()
-        print(f"❌ Execution crash:\n{error_details}")        
-        # DEFINITIVE DIAGNOSTIC FIX: Text the exact internal issue straight to your phone!
-        error_message = f"❌ *Error Processing Meal Card*\n\nReason:\n`{str(e)}`"
-        try:
-            bot.reply_to(message, error_message, parse_mode="Markdown")
-        except telebot.apihelper.ApiTelegramException:
-            bot.reply_to(message, error_message)
+        # The chat gets a fixed sentence. Exception text can contain the bot
+        # token (the file URL) or other credentials, so it stays in the logs.
+        reply_failure(message, PHOTO_ERROR_TEXT, e, "❌ Execution crash:")
 
 
 # Matches an optional leading "$", digits, and an optional 1-2 decimal
@@ -297,8 +667,7 @@ def handle_price_reply(message, row_number):
             sheet_cache[cache_index]["Price"] = price
         bot.reply_to(message, f"💰 Logged ${price:.2f} for this meal.")
     except Exception as e:
-        print(f"⚠️ Failed to log price: {e}")
-        bot.reply_to(message, f"❌ Couldn't save the price to the sheet.\nReason: `{str(e)}`", parse_mode="Markdown")
+        reply_failure(message, PRICE_ERROR_TEXT, e, "⚠️ Failed to log price:")
 
 
 # HANDLER 2: Delete Last Entry (with ownership + time-window guardrails)
@@ -348,12 +717,7 @@ def handle_delete_last_entry(message):
         bot.reply_to(message, f"🗑️ Deleted your last entry: \"{row_data.get('Meal', 'that meal')}\".")
 
     except Exception as e:
-        print(f"⚠️ Failed to delete entry: {e}")
-        error_message = f"❌ *Couldn't delete the entry*\n\nReason:\n`{str(e)}`"
-        try:
-            bot.reply_to(message, error_message, parse_mode="Markdown")
-        except telebot.apihelper.ApiTelegramException:
-            bot.reply_to(message, error_message)
+        reply_failure(message, DELETE_ERROR_TEXT, e, "⚠️ Failed to delete entry:")
 
 
 @bot.message_handler(commands=['delete', 'undo'])
@@ -372,8 +736,7 @@ def handle_refresh_cache(message):
         load_cache()
         bot.reply_to(message, f"🔄 Cache refreshed — {len(sheet_cache)} rows loaded from the sheet.")
     except Exception as e:
-        print(f"⚠️ Failed to refresh cache: {e}")
-        bot.reply_to(message, f"❌ Couldn't refresh the cache.\nReason: `{str(e)}`", parse_mode="Markdown")
+        reply_failure(message, REFRESH_ERROR_TEXT, e, "⚠️ Failed to refresh cache:")
 
 
 # Shared helper: pulls the numeric fields out of a sheet row safely.
@@ -455,12 +818,7 @@ def handle_daily_total(message):
             bot.reply_to(message, summary)
 
     except Exception as e:
-        print(f"⚠️ Failed to compute daily total: {e}")
-        error_message = f"❌ *Couldn't compute your daily total*\n\nReason:\n`{str(e)}`"
-        try:
-            bot.reply_to(message, error_message, parse_mode="Markdown")
-        except telebot.apihelper.ApiTelegramException:
-            bot.reply_to(message, error_message)
+        reply_failure(message, TOTAL_ERROR_TEXT, e, "⚠️ Failed to compute daily total:")
 
 
 def build_line_chart(title, x_labels, calories, protein, carbs, fat, price):
@@ -567,12 +925,7 @@ def handle_graph_daily(message):
         bot.send_photo(message.chat.id, chart_buf, caption=f"📈 Nutrition & spend across meals — {target_date}")
 
     except Exception as e:
-        print(f"⚠️ Failed to build daily graph: {e}")
-        error_message = f"❌ *Couldn't build the daily graph*\n\nReason:\n`{str(e)}`"
-        try:
-            bot.reply_to(message, error_message, parse_mode="Markdown")
-        except telebot.apihelper.ApiTelegramException:
-            bot.reply_to(message, error_message)
+        reply_failure(message, GRAPH_DAILY_ERROR_TEXT, e, "⚠️ Failed to build daily graph:")
 
 
 # HANDLER 5: Weekly Graph — daily totals over the last 7 days
@@ -618,12 +971,7 @@ def handle_graph_weekly(message):
         bot.send_photo(message.chat.id, chart_buf, caption="📈 Daily nutrition & spend totals — last 7 days")
 
     except Exception as e:
-        print(f"⚠️ Failed to build weekly graph: {e}")
-        error_message = f"❌ *Couldn't build the weekly graph*\n\nReason:\n`{str(e)}`"
-        try:
-            bot.reply_to(message, error_message, parse_mode="Markdown")
-        except telebot.apihelper.ApiTelegramException:
-            bot.reply_to(message, error_message)
+        reply_failure(message, GRAPH_WEEKLY_ERROR_TEXT, e, "⚠️ Failed to build weekly graph:")
 
 
 # HANDLER 6: Text Response Assistant
@@ -640,19 +988,14 @@ def handle_text_fallback(message):
     )
     bot.reply_to(message, feedback, parse_mode="Markdown")
 
-# Use the token as part of the webhook path so the endpoint can't be
-# guessed/spammed by someone who doesn't already know your bot token.
+# The path is fixed. Render's edge logs the raw path before this app runs, so
+# it must not contain the bot token or the webhook secret. Telegram proves the
+# caller with X-Telegram-Bot-Api-Secret-Token, set via set_webhook(secret_token=...).
 # NOTE (future improvement): Render's free tier spins this instance down after
 # ~15 min of no inbound HTTP traffic. This webhook fix resolves the 409 polling
 # conflict, but does NOT prevent spin-down/cold-start on its own. To keep the
 # instance warm, set up an external uptime pinger (e.g. UptimeRobot, or a cron
 # job) hitting the "/" route every ~10 minutes. Not implemented yet — revisit later.
-
-WEBHOOK_PATH = f"/webhook/{TELEGRAM_TOKEN}"
-
-# Render sets this automatically to your live https URL, e.g.
-# https://your-service-name.onrender.com
-RENDER_EXTERNAL_URL = os.environ.get("RENDER_EXTERNAL_URL")
 
 app = Flask(__name__)
 
@@ -664,28 +1007,34 @@ def home():
 def telegram_webhook():
     if request.headers.get('content-type') != 'application/json':
         abort(403)
+    provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token")
+    if not webhook_secret_matches(provided, WEBHOOK_SECRET_TOKEN):
+        abort(403)
     update = telebot.types.Update.de_json(request.get_data().decode('utf-8'))
     bot.process_new_updates([update])
     return '', 200
 
-def run_flask():
-    port = int(os.environ.get("PORT", 10000))
+def run_flask(port: int) -> None:
     app.run(host="0.0.0.0", port=port)
 
-if __name__ == "__main__":
-    if not RENDER_EXTERNAL_URL:
-        raise RuntimeError(
-            "RENDER_EXTERNAL_URL is not set. This is auto-provided by Render "
-            "in Web Service deploys — if it's missing, check that this is "
-            "actually running as a Render Web Service (not a background worker)."
-        )
+def _startup_failure(exc: BaseException) -> None:
+    if isinstance(exc, ConfigError):
+        print(f"❌ {exc}")
+    else:
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        print(f"❌ Startup failed\n{redact_secrets(detail)}")
+    raise SystemExit(1) from None
 
-    full_webhook_url = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}"
+def serve() -> None:
+    # Every env check finishes before the sheet client or Telegram is contacted.
+    full_webhook_url = validate_render_external_url(os.environ.get("RENDER_EXTERNAL_URL"))
+    port = validate_port(os.environ.get("PORT"))
+    init_sheet()
 
     # Always clear any old webhook/polling state before registering the new
     # one, so a stale hook from a previous deploy can't collide with this one.
     bot.remove_webhook()
-    bot.set_webhook(url=full_webhook_url)
+    bot.set_webhook(url=full_webhook_url, secret_token=WEBHOOK_SECRET_TOKEN)
     print(f"✅ Webhook registered at {full_webhook_url}")
 
     # Populates the "/" command menu shown in the Telegram chat UI (tap the
@@ -707,4 +1056,10 @@ if __name__ == "__main__":
     load_cache()
 
     print("🚀 Bot server running via webhook (no polling, no 409 conflicts)...")
-    run_flask()  # run in the main thread now — this IS the server
+    run_flask(port)  # run in the main thread now — this IS the server
+
+if __name__ == "__main__":
+    try:
+        serve()
+    except Exception as exc:
+        _startup_failure(exc)
