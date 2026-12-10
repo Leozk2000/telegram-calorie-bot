@@ -4,6 +4,29 @@ All notable changes to this project are documented here. Dates reflect when
 changes were made during development, not necessarily separate public
 releases.
 
+## [Unreleased]
+
+### Security
+- Chat error replies no longer include exception text. A failed Telegram file
+  download puts the bot token in the `requests` error, and that text was being
+  sent to the chat and printed in the logs.
+- Log lines, access logs, and uncaught tracebacks are redacted. The bot token,
+  Gemini key, and service-account private key are removed, along with
+  token-shaped strings and private-key blocks.
+- Startup rejects a missing or malformed `TELEGRAM_TOKEN`, `GEMINI_KEY`,
+  `GOOGLE_CREDS`, `RENDER_EXTERNAL_URL`, or `PORT` without printing the value.
+- After this is deployed, rotate `TELEGRAM_TOKEN` in BotFather and update it
+  on Render. The previous token may already be in a chat transcript or in
+  Render logs.
+
+### Changed
+- The ignore file is `.gitignore` (it was previously named `gitignore`, so
+  git was not applying it).
+- Direct dependencies are pinned in `requirements.txt`.
+- Python is pinned to 3.14.3 in `.python-version`, which Render reads. That
+  is the interpreter Render already assigns to a service created in
+  September 2026.
+
 ## [1.1.0] - 2026-09-11
 
 ### Added
